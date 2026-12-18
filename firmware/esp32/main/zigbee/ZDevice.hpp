@@ -77,6 +77,11 @@ class ZDevice {
     [[nodiscard]] bool has_explicit_maintenance() const;
     /** Waits until the device rejoins or forms a connection within the given timeout. */
     [[nodiscard]] bool wait_for_connection(std::chrono::milliseconds timeout) const;
+    /**
+     * Waits for loss of the Zigbee connection without consuming the shared event.
+     * Returns true if already disconnected or if the stack signals a loss during the wait.
+     */
+    [[nodiscard]] bool wait_for_disconnection(std::chrono::milliseconds timeout) const;
     /** Sends explicit reports and waits for APS confirmations without holding the SDK lock. */
     [[nodiscard]] PublishResult publish(const PublishRequest& request);
     /** Registers the hardware-specific listener used for LEDs and identify effects. */
@@ -97,7 +102,7 @@ class ZDevice {
     void set_awake_reason(app::AwakeReason reason, bool active);
     /** Opens or extends the timed USB maintenance window. */
     void open_maintenance_window(std::chrono::milliseconds duration);
-    /** Updates the externally visible device state. */
+    /** Updates the sleep lock, publishes connection changes and notifies the board listener. */
     void set_device_state(ZigbeeDeviceState newState);
     /** Marks the current session as connected and wakes any waiter. */
     void on_connected();
@@ -143,6 +148,8 @@ class ZDevice {
     static constexpr EventBits_t REPORT_DONE_BIT = BIT6;
     /** Set along with REPORT_DONE_BIT only for a successful acknowledged transmission. */
     static constexpr EventBits_t REPORT_SUCCESS_BIT = BIT7;
+    /** Set while the stack has no connection, including before the initial join. */
+    static constexpr EventBits_t DISCONNECTED_BIT = BIT8;
     /** Home Assistant coordinator address used for explicit reports. */
     static constexpr uint16_t REPORT_DESTINATION_ADDRESS = 0;
     /** Home Automation endpoint on the Home Assistant coordinator. */
@@ -252,8 +259,8 @@ class ZDevice {
     std::shared_ptr<devices::AbstractDeviceEventListener> deviceListener{nullptr};
     /** Board-specific input used to request a full factory reset. */
     sensors::GpioInput factoryResetButton{HASS_SENSOR_FACTORY_RESET_GPIO, HASS_SENSOR_FACTORY_RESET_LOW_ACTIVE ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE, HASS_SENSOR_FACTORY_RESET_LOW_ACTIVE ? GPIO_PULLDOWN_DISABLE : GPIO_PULLDOWN_ENABLE};
-    /** Input that selects whether the device should advertise itself as battery powered. */
-    sensors::GpioInput powerSourceBattery{HASS_SENSOR_POWER_SOURCE_GPIO};
+    /** Power-source strap. The single pull-down selects battery mode when left open. */
+    sensors::GpioInput powerSourceBattery{HASS_SENSOR_POWER_SOURCE_GPIO, GPIO_PULLUP_DISABLE, GPIO_PULLDOWN_ENABLE};
     /** Current high-level Zigbee state used by the hardware listener. */
     ZigbeeDeviceState deviceState{ZigbeeDeviceState::SETUP};
     /** Serializes awake reasons, device state, sleep permission, and PM-lock transitions. */
@@ -264,7 +271,7 @@ class ZDevice {
     std::optional<AttributeReport> pendingReport{};
     /** Transaction sequence for explicit reports; protected by publishMutex. */
     uint8_t reportSequence{0};
-    /** Event group used to wake the main application once Zigbee reconnects. */
+    /** Shared events for connectivity, awake windows and report confirmations. */
     EventGroupHandle_t eventGroup{nullptr};
     /** FreeRTOS timer that expires the bounded maintenance awake reason. */
     TimerHandle_t maintenanceTimer{nullptr};
@@ -297,7 +304,7 @@ class ZDevice {
     /** OTA receive state for the currently running OTA session. */
     OtaStatus otaStatus{};
 
-    /** Entry point of the long-lived Zigbee task. */
+    /** Configures the sleepy end device and its polling interval, then runs the Zigbee stack. */
     static void zb_main_task(void* arg);
     /** Waits for and debounces the board-specific full-factory-reset button. */
     static void factory_reset_button_task(void* arg);
@@ -315,7 +322,7 @@ class ZDevice {
     [[nodiscard]] bool is_factory_reset_button_pressed() const;
     /** Top-level Zigbee action callback registered with the stack. */
     static esp_err_t on_zb_action(esp_zb_core_action_callback_id_t callbackId, const void* message);
-    /** Handles the Zigbee app-signal switchboard. */
+    /** Routes stack events to commissioning, connection recovery and sleep handling. */
     void handle_app_signal(esp_zb_app_signal_t* signal);
     /** Handles attribute writes from Zigbee, such as identify or debug-light commands. */
     static esp_err_t on_attr_changed(const esp_zb_zcl_set_attr_value_message_t* message);
@@ -325,7 +332,7 @@ class ZDevice {
     static esp_err_t on_default_response(const esp_zb_zcl_cmd_default_resp_message_t* message);
     /** Receives APS confirmations and signals completion only for the pending explicit report. */
     static void on_report_confirm(esp_zb_apsde_data_confirm_t confirmation);
-    /** Sends one frame to the Home Assistant coordinator and waits up to ten seconds for its APS ACK. */
+    /** Sends one frame to the coordinator and waits up to ten seconds for an APS ACK or disconnection. */
     [[nodiscard]] bool send_report(uint16_t cluster, const AttributeReport& report);
     /** Strips the OTA element header and validates the payload framing used by Espressif's OTA path. */
     esp_err_t on_ota_upgrade_data_message(uint32_t totalSize, void* payload, uint16_t payloadSize, void** outBuffer, uint16_t* outLength);

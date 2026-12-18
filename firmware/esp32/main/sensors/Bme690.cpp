@@ -30,7 +30,8 @@ Bme690::Bme690(gpio_num_t sda, gpio_num_t scl) : sda_(sda), scl_(scl) {
     sensor_.amb_temp = 25;
 
     sensorConfig_.os_hum = BME69X_OS_1X;
-    sensorConfig_.os_pres = BME69X_OS_16X;
+    // Four pressure samples shorten each forced conversion while retaining some noise reduction.
+    sensorConfig_.os_pres = BME69X_OS_4X;
     sensorConfig_.os_temp = BME69X_OS_2X;
     sensorConfig_.filter = BME69X_FILTER_OFF;
     sensorConfig_.odr = BME69X_ODR_NONE;

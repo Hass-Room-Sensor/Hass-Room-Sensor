@@ -16,9 +16,9 @@
 constexpr uint16_t OTA_IMAGE_TYPE = 100;
 
 // Use the internal or external antenna.
-constexpr bool HASS_SENSOR_ANTENNA_EXTERNAL = true;
+constexpr bool HASS_SENSOR_ANTENNA_EXTERNAL = false;
 
-// Input high when the device is battery powered.
+// Optional D3/J2 strap, low for battery (default) and high for external power.
 constexpr gpio_num_t HASS_SENSOR_POWER_SOURCE_GPIO = gpio_num_t::GPIO_NUM_21;
 
 // The XIAO BOOT button pulls GPIO9 low while pressed.

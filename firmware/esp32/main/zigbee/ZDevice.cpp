@@ -34,6 +34,7 @@
 #include <array>
 #include <cassert>
 #include <cstdio>
+#include <span>
 
 extern "C" {
 /**
@@ -68,7 +69,7 @@ void ZDevice::init() {
     if (eventGroup == nullptr) {
         eventGroup = xEventGroupCreate();
         assert(eventGroup != nullptr);
-        xEventGroupSetBits(eventGroup, OTA_IDLE_BIT);
+        xEventGroupSetBits(eventGroup, OTA_IDLE_BIT | DISCONNECTED_BIT);
     }
     if (maintenanceTimer == nullptr) {
         maintenanceTimer = xTimerCreate("maintenance", pdMS_TO_TICKS(60000), pdFALSE, this, maintenance_timer_callback);
@@ -153,6 +154,12 @@ bool ZDevice::has_explicit_maintenance() const {
 bool ZDevice::wait_for_connection(std::chrono::milliseconds timeout) const {
     const EventBits_t bits = xEventGroupWaitBits(eventGroup, CONNECTED_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout.count()));
     return (bits & CONNECTED_BIT) != 0;
+}
+
+bool ZDevice::wait_for_disconnection(std::chrono::milliseconds timeout) const {
+    const TickType_t ticks = std::max<TickType_t>(1, pdMS_TO_TICKS(timeout.count()));
+    const EventBits_t bits = xEventGroupWaitBits(eventGroup, DISCONNECTED_BIT, pdFALSE, pdFALSE, ticks);
+    return (bits & DISCONNECTED_BIT) != 0;
 }
 
 void ZDevice::set_button_processing(bool active) {
@@ -370,9 +377,13 @@ PublishResult ZDevice::publish(const PublishRequest& request) {
 bool ZDevice::send_report(uint16_t cluster, const AttributeReport& report) {
     {
         const StackLock stackLock;
+        // An earlier report in the same publish cycle may have triggered network recovery.
+        if (!has_connection()) {
+            return false;
+        }
         xEventGroupClearBits(eventGroup, REPORT_DONE_BIT | REPORT_SUCCESS_BIT);
         pendingReport = report;
-        auto bytes = pendingReport->bytes();
+        const std::span<uint8_t> bytes = pendingReport->bytes();
         esp_zb_apsde_data_req_t request{};
         request.dst_addr_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
         request.dst_addr.addr_short = REPORT_DESTINATION_ADDRESS;
@@ -390,8 +401,8 @@ bool ZDevice::send_report(uint16_t cluster, const AttributeReport& report) {
             return false;
         }
     }
-    // Releasing the stack lock here lets the Zigbee task deliver the APS confirmation.
-    const EventBits_t bits = xEventGroupWaitBits(eventGroup, REPORT_DONE_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(10000));
+    // Release the stack lock so Zigbee can deliver the APS confirmation or signal that the connection was lost.
+    const EventBits_t bits = xEventGroupWaitBits(eventGroup, REPORT_DONE_BIT | DISCONNECTED_BIT, pdFALSE, pdFALSE, pdMS_TO_TICKS(10000));
     const StackLock stackLock;
     pendingReport.reset();
     const bool success = (bits & REPORT_SUCCESS_BIT) != 0;
@@ -564,9 +575,9 @@ void ZDevice::zb_main_task(void* /*arg*/) {
     networkConfig.nwk_cfg.zed_cfg.ed_timeout = ESP_ZB_ED_AGING_TIMEOUT_64MIN;
     networkConfig.nwk_cfg.zed_cfg.keep_alive = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(5)).count(); // Stack keep-alive timeout; long-poll cadence is configured separately below.
     esp_zb_init(&networkConfig);
-    // Use a 3-second normal poll interval. The stack keeps its shorter fast-poll behavior
+    // Use a 5-second normal poll interval. The stack keeps its shorter fast-poll behavior
     // while completing active exchanges.
-    esp_zb_set_default_long_poll_interval(3000);
+    esp_zb_set_default_long_poll_interval(5000);
     ESP_LOGD(TAG, "esp_zb_init.");
 
     esp_zb_cluster_list_t* clusterList = device.setup_temp_sensor();
@@ -916,11 +927,14 @@ void ZDevice::set_device_state(ZigbeeDeviceState newState) {
 #if defined(CONFIG_PM_ENABLE) && defined(CONFIG_HASS_ENVIRONMENT_SENSOR_SLEEP_MODE_LIGHT_SLEEP)
     sync_light_sleep_permission();
 #endif
-    if (const auto connected = connection_update(newState); eventGroup && connected) {
+    // Clear the old state first so a woken task observes only the new connectivity state.
+    if (const std::optional<bool> connected = connection_update(newState); eventGroup && connected) {
         if (*connected) {
+            xEventGroupClearBits(eventGroup, DISCONNECTED_BIT);
             xEventGroupSetBits(eventGroup, CONNECTED_BIT);
         } else {
             xEventGroupClearBits(eventGroup, CONNECTED_BIT);
+            xEventGroupSetBits(eventGroup, DISCONNECTED_BIT);
         }
     }
     if (deviceListener) {
@@ -942,7 +956,7 @@ void ZDevice::on_app_signal(esp_zb_app_signal_t* signal) {
 
 void ZDevice::handle_app_signal(esp_zb_app_signal_t* signalStruct) {
     const esp_err_t errorStatus = signalStruct->esp_err_status;
-    const auto signalType = static_cast<esp_zb_app_signal_type_t>(*signalStruct->p_app_signal);
+    const esp_zb_app_signal_type_t signalType = static_cast<esp_zb_app_signal_type_t>(*signalStruct->p_app_signal);
 
     switch (signalType) {
         case ESP_ZB_ZDO_SIGNAL_SKIP_STARTUP:
@@ -998,7 +1012,9 @@ void ZDevice::handle_app_signal(esp_zb_app_signal_t* signalStruct) {
             handle_can_sleep_signal();
             break;
 
+        case ESP_ZB_NWK_SIGNAL_NO_ACTIVE_LINKS_LEFT:
         case ESP_ZB_ZDO_DEVICE_UNAVAILABLE:
+            // Wake the application so it can bound the time spent trying to rejoin.
             set_device_state(ZigbeeDeviceState::CONNECTING);
             ESP_LOGI(TAG, "ZigBee device unavailable (status: %s). Trying to rejoin...", esp_err_to_name(errorStatus));
             schedule_commissioning(ESP_ZB_BDB_MODE_NETWORK_STEERING);
@@ -1019,7 +1035,7 @@ void ZDevice::handle_app_signal(esp_zb_app_signal_t* signalStruct) {
             break;
 
         case ESP_ZB_ZDO_SIGNAL_LEAVE: {
-            const auto* leaveParams = static_cast<esp_zb_zdo_signal_leave_params_t*>(esp_zb_app_signal_get_params(signalStruct->p_app_signal));
+            const esp_zb_zdo_signal_leave_params_t* leaveParams = static_cast<esp_zb_zdo_signal_leave_params_t*>(esp_zb_app_signal_get_params(signalStruct->p_app_signal));
             if (leaveParams && leaveParams->leave_type == ESP_ZB_NWK_LEAVE_TYPE_RESET) {
                 set_device_state(ZigbeeDeviceState::SETUP);
                 ESP_LOGW(TAG, "ZigBee leave signal with device reset request and error status '%s' received.", esp_err_to_name(errorStatus));
