@@ -2,3 +2,5 @@
 CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=n
 # ESP32-C6 supports peripheral power-down during automatic light sleep.
 CONFIG_PM_POWER_DOWN_PERIPHERAL_IN_LIGHT_SLEEP=y
+# Keep the RF switch off between radio activity on the XIAO.
+CONFIG_PM_LIGHT_SLEEP_CALLBACKS=y

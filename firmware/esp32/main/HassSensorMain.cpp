@@ -161,62 +161,67 @@ void init_power_management() {
 #endif
 }
 
-/** Enters timed deep sleep only after OTA ends, excluding a new OTA start during the transition. */
-[[noreturn]] void start_deep_sleep(std::chrono::microseconds duration, const std::shared_ptr<devices::AbstractDeviceEventListener>& deviceListener) {
+/** Selects the normal sampling interval or the retained Zigbee retry delay. */
+enum class DeepSleepReason { Periodic, NetworkOutage };
+
+/**
+ * Waits for OTA to finish and enters timed deep sleep if the requested reason still applies.
+ * Returns to the main loop if the connection changes or maintenance takes over an outage.
+ * Records a failed connection attempt only when committing to outage sleep.
+ */
+void try_deep_sleep(app::RetainedState& retainedState, const std::shared_ptr<devices::AbstractDeviceEventListener>& deviceListener, DeepSleepReason reason) {
+    zigbee::ZDevice& device = *zigbee::ZDevice::get_instance();
     for (;;) {
-        zigbee::ZDevice::get_instance()->wait_for_ota_completion();
+        device.wait_for_ota_completion();
+        // A new OTA transfer can begin between the wait and acquiring the stack lock.
         const zigbee::StackLock stackLock;
-        if (zigbee::ZDevice::get_instance()->is_ota_active()) {
+        if (device.is_ota_active()) {
             continue;
+        }
+        std::chrono::minutes duration = app::RetainedState::WAKE_INTERVAL;
+        if (reason == DeepSleepReason::NetworkOutage) {
+            if (device.has_connection() || device.has_explicit_maintenance()) {
+                return;
+            }
+            duration = retainedState.outage_retry_delay();
+            retainedState.note_outage_attempt_failed();
+            ESP_LOGW(TAG, "Zigbee remains disconnected; retrying in %lld minutes.", duration.count());
+        } else {
+            if (!device.has_connection()) {
+                return;
+            }
+            ESP_LOGI(TAG, "Entering deep sleep for %lld minutes.", duration.count());
         }
         if (deviceListener) {
             deviceListener->prepare_for_deep_sleep();
         }
-        ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(duration.count()));
+        ESP_ERROR_CHECK(esp_sleep_enable_timer_wakeup(std::chrono::duration_cast<std::chrono::microseconds>(duration).count()));
         esp_deep_sleep_start();
     }
 }
 
-/** Returns the joined Zigbee session to deep sleep until the next measurement interval. */
-[[noreturn]] void schedule_next_wake_and_sleep(const std::shared_ptr<devices::AbstractDeviceEventListener>& deviceListener) {
-    ESP_LOGI(TAG, "Entering deep sleep for %lld seconds.", std::chrono::duration_cast<std::chrono::seconds>(app::RetainedState::WAKE_INTERVAL).count());
-    start_deep_sleep(app::RetainedState::WAKE_INTERVAL, deviceListener);
-}
-
 /**
- * Suspends the current FreeRTOS task for the requested duration.
- *
- * Uses `vTaskDelay()` instead of `std::this_thread::sleep_for()` so the scheduler can continue
- * running the Zigbee stack and power-management code that drives automatic light sleep.
+ * Returns true once the measurement is due, or false if Zigbee reports a disconnection first.
+ * The caller advances the deadline only when it is ready to measure.
  */
-template <class Rep, class Period>
-void free_rtos_sleep(const std::chrono::duration<Rep, Period> d) {
-    if constexpr (std::is_same_v<std::chrono::duration<Rep, Period>, std::chrono::milliseconds>) {
-        vTaskDelay(pdMS_TO_TICKS(d.count()));
-    } else {
-        vTaskDelay(pdMS_TO_TICKS(std::chrono::duration_cast<std::chrono::milliseconds>(d).count()));
+[[nodiscard]] bool wait_for_measurement(const app::PeriodicDeadline& deadline, const zigbee::ZDevice& device) {
+    // Recheck the monotonic deadline after each wait because FreeRTOS waits in whole ticks.
+    for (app::PeriodicDeadline::Clock::time_point now = app::PeriodicDeadline::Clock::now(); now < deadline.next(); now = app::PeriodicDeadline::Clock::now()) {
+        if (device.wait_for_disconnection(std::chrono::ceil<std::chrono::milliseconds>(deadline.next() - now))) {
+            return false;
+        }
     }
-}
-
-/**
- * Blocks the application task until the next scheduled measurement cycle while the Zigbee stack
- * remains joined and can use automatic light sleep between polls.
- */
-void wait_for_next_cycle_light_sleep(app::PeriodicDeadline& deadline) {
-    const auto now = app::PeriodicDeadline::Clock::now();
-    if (now < deadline.next()) {
-        free_rtos_sleep(std::chrono::duration_cast<std::chrono::milliseconds>(deadline.next() - now));
-    }
-    deadline.advance_past(app::PeriodicDeadline::Clock::now());
+    return true;
 }
 
 #ifdef CONFIG_HASS_ENVIRONMENT_SENSOR_SLEEP_MODE_LIGHT_SLEEP
 /**
- * Holds the device awake long enough for the first Home Assistant interview to finish.
+ * Gives Home Assistant time for its initial interview while the application holds off light sleep.
+ * Returns early on a disconnection so the main loop can start recovery.
  */
 void keep_awake_for_initial_interview() {
     ESP_LOGI(TAG, "Keeping the device awake for %lld seconds so the initial Home Assistant interview can complete.", std::chrono::duration_cast<std::chrono::seconds>(INITIAL_INTERVIEW_AWAKE_TIME).count());
-    free_rtos_sleep(INITIAL_INTERVIEW_AWAKE_TIME);
+    static_cast<void>(zigbee::ZDevice::get_instance()->wait_for_disconnection(INITIAL_INTERVIEW_AWAKE_TIME));
 }
 #endif
 
@@ -254,16 +259,6 @@ bool wait_for_connection_during_maintenance() {
     return device.has_connection();
 }
 
-/**
- * Backs off with RTC-retained state while the device has no usable Zigbee parent/coordinator.
- */
-[[noreturn]] void schedule_outage_retry(app::RetainedState& retainedState, const std::shared_ptr<devices::AbstractDeviceEventListener>& deviceListener) {
-    const auto retryDelay = retainedState.outage_retry_delay();
-    retainedState.note_outage_attempt_failed();
-    ESP_LOGW(TAG, "Zigbee remains disconnected; retrying in %lld minutes.", retryDelay.count());
-    start_deep_sleep(retryDelay, deviceListener);
-}
-
 void mark_running_partition_valid() {
     const esp_partition_t* runningPartition = esp_ota_get_running_partition();
     esp_ota_img_states_t imageState{};
@@ -291,7 +286,8 @@ void dump_pm_diagnostics() {
 #endif
 
 /**
- * Executes one sensor-measurement and optional Zigbee publish cycle.
+ * Samples the sensors and sends any reports that are due.
+ * Updates retained report history only for groups acknowledged by the coordinator.
  */
 void run_measurement_cycle(app::RetainedState& retainedState) {
     const models::EnvironmentalReadings environmentalReadings = collect_environmental_readings();
@@ -325,6 +321,10 @@ void run_measurement_cycle(app::RetainedState& retainedState) {
     if (published.battery && quantizedBattery) {
         retainedState.mark_battery_reported(*quantizedBattery);
     }
+    // A confirmed report shows that the path to the coordinator works again.
+    if (published.environmental || published.battery) {
+        retainedState.reset_outage_retry();
+    }
 
 #ifdef CONFIG_HASS_ENVIRONMENT_SENSOR_SLEEP_MODE_LIGHT_SLEEP
     if (retainedState.is_initial_startup()) {
@@ -338,6 +338,7 @@ void run_measurement_cycle(app::RetainedState& retainedState) {
 }
 } // namespace
 
+/** Initializes the application and runs the measurement schedule and Zigbee recovery loop. */
 void mainLoop() {
     esp_log_level_set(TAG, ESP_LOG_INFO);
     // ESP-IDF's VFS layer emits very noisy verbose traces under the `vfs_calls` tag. Keep the global
@@ -359,7 +360,7 @@ void mainLoop() {
     zigbee::ZDevice::get_instance()->set_device_listener(deviceListener);
     zigbee::ZDevice::get_instance()->set_connected_light_sleep_allowed(!retainedState.is_initial_startup());
     zigbee::ZDevice::get_instance()->init();
-    const auto startupMaintenance = app::AwakeReasons::startup_maintenance(retainedState.is_timer_wakeup());
+    const std::chrono::seconds startupMaintenance = app::AwakeReasons::startup_maintenance(retainedState.is_timer_wakeup());
     if (startupMaintenance > std::chrono::seconds::zero()) {
         zigbee::ZDevice::get_instance()->open_maintenance_window(startupMaintenance);
     }
@@ -367,36 +368,40 @@ void mainLoop() {
     dump_pm_diagnostics();
 #endif
 
+    zigbee::ZDevice& device = *zigbee::ZDevice::get_instance();
+    bool firstMeasurement = true;
     while (true) {
-        zigbee::ZDevice::get_instance()->wait_for_ota_completion();
-        if (!ensure_zigbee_connection()) {
-            if (wait_for_connection_during_maintenance()) {
-                retainedState.reset_outage_retry();
-            } else {
-                schedule_outage_retry(retainedState, deviceListener);
+        device.wait_for_ota_completion();
+        if (!ensure_zigbee_connection() && !wait_for_connection_during_maintenance()) {
+            try_deep_sleep(retainedState, deviceListener, DeepSleepReason::NetworkOutage);
+            continue;
+        }
+
+        if constexpr (USE_LIGHT_SLEEP) {
+            // Report immediately on startup. Subsequent reports follow the original schedule.
+            if (!firstMeasurement) {
+                if (!wait_for_measurement(environmentalDeadline, device)) {
+                    // Retry the connection without consuming this measurement deadline.
+                    continue;
+                }
+                // OTA may have started while waiting for the deadline.
+                device.wait_for_ota_completion();
+                if (!device.has_connection()) {
+                    continue;
+                }
+                environmentalDeadline.advance_past(app::PeriodicDeadline::Clock::now());
+#if defined(CONFIG_HASS_ENVIRONMENT_SENSOR_PM_DIAGNOSTICS) && defined(CONFIG_PM_ENABLE)
+                dump_pm_diagnostics();
+#endif
+                retainedState.advance_wake_cycle();
             }
-        } else {
-            retainedState.reset_outage_retry();
+            firstMeasurement = false;
         }
 
         run_measurement_cycle(retainedState);
 
-        if (!zigbee::ZDevice::get_instance()->has_connection()) {
-            if (wait_for_connection_during_maintenance()) {
-                retainedState.reset_outage_retry();
-                continue;
-            }
-            schedule_outage_retry(retainedState, deviceListener);
-        }
-
-        if constexpr (USE_LIGHT_SLEEP) {
-            wait_for_next_cycle_light_sleep(environmentalDeadline);
-#if defined(CONFIG_HASS_ENVIRONMENT_SENSOR_PM_DIAGNOSTICS) && defined(CONFIG_PM_ENABLE)
-            dump_pm_diagnostics();
-#endif
-            retainedState.advance_wake_cycle();
-        } else {
-            schedule_next_wake_and_sleep(deviceListener);
+        if constexpr (!USE_LIGHT_SLEEP) {
+            try_deep_sleep(retainedState, deviceListener, DeepSleepReason::Periodic);
         }
     }
 }

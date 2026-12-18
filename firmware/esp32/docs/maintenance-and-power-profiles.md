@@ -18,11 +18,13 @@ export SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.release;sdkconfig.device
 
 The battery profile permits normal USB sleep behavior and enables supported C6 peripheral power-down. USB power measurements still include the board's charging path; they are not battery-current measurements. Compare old and new firmware with the same supply, charging state, cable, USB profile, Zigbee parent, and measurement cadence.
 
+The XIAO uses its internal antenna by default. With `CONFIG_PM_LIGHT_SLEEP_CALLBACKS` enabled, the firmware turns the RF switch off as the ESP32 enters automatic light sleep and powers it back up before Zigbee resumes. The switch is also off during timed deep sleep, including outage backoff. On the XIAO carrier, the optional GPIO21 power-source strap uses a pull-down so an open strap selects battery mode.
+
 The current board has no SCD41 fitted. SCD41 is disabled by the board configuration, so BME690 supplies temperature, humidity, and pressure. The CO2 cluster remains present for compatibility, but its value is not updated or refreshed without a valid SCD41 sample. Home Assistant can therefore retain the last value it received; that retained value is not a current measurement. Mock SCD41 readings are available only through an explicit test build configuration.
 
 ## Identify acceptance
 
-On a healthy joined mesh, the normal idle poll interval is three seconds and Identify should start within five seconds. Test 20 requests at varied points in the poll interval and record each successful visible start time. Record delivery losses separately; an unavailable parent or coordinator is outside this latency target. Parent aging and command retention are separate from the end device's poll interval.
+On a healthy joined mesh, the normal idle poll interval is five seconds. A request can wait almost a full poll period before delivery. Test 20 Identify requests at varied points in the poll interval. Record visible start times against the five-second target and count delivery losses. Then disconnect the parent just after a report and confirm that the bounded rejoin attempt starts on the Zigbee loss signal, followed by deep-sleep backoff if recovery fails.
 
 ## Current power evidence
 
